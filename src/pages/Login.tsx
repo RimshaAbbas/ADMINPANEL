@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { Mail, Lock, Eye, EyeOff, ArrowRight } from 'lucide-react'
 import AuthLayout from '../components/AuthLayout'
@@ -20,6 +20,25 @@ export default function Login({ setIsAuthenticated }: LoginProps) {
   const [errors, setErrors] = useState<Partial<LoginFormData & { general: string }>>({})
   const [showPassword, setShowPassword] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
+  const [showSignupMenu, setShowSignupMenu] = useState(false)
+  const [sessionExpiredMsg, setSessionExpiredMsg] = useState('')
+
+  // ── Detect session expiry / inactivity logout ────────────────────────────
+  useEffect(() => {
+    // Check if redirected here due to inactivity timeout
+    const reason = sessionStorage.getItem('logout_reason')
+    if (reason === 'inactivity') {
+      setSessionExpiredMsg('You were logged out due to 20 minutes of inactivity.')
+      sessionStorage.removeItem('logout_reason')
+    }
+
+    const { data: listener } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT') {
+        setIsAuthenticated(false)
+      }
+    })
+    return () => listener.subscription.unsubscribe()
+  }, [setIsAuthenticated])
 
   const validateEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
 
@@ -33,27 +52,23 @@ export default function Login({ setIsAuthenticated }: LoginProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    const newErrors: Partial<LoginFormData> = {}
+    setSessionExpiredMsg('')
 
+    const newErrors: Partial<LoginFormData> = {}
     if (!formData.email.trim()) newErrors.email = 'Email is required'
     else if (!validateEmail(formData.email)) newErrors.email = 'Please enter a valid email'
     if (!formData.password.trim()) newErrors.password = 'Password is required'
 
-    if (Object.keys(newErrors).length > 0) {
-      setErrors(newErrors)
-      return
-    }
+    if (Object.keys(newErrors).length > 0) { setErrors(newErrors); return }
 
     setIsLoading(true)
-
     try {
       const { data, error } = await supabase.auth.signInWithPassword({
         email: formData.email,
-        password: formData.password
+        password: formData.password,
       })
 
       if (error) {
-        // Show friendly message if email not confirmed
         if (error.message.includes('Email not confirmed')) {
           setErrors({ email: 'Please confirm your email before logging in. Check your inbox.' })
         } else {
@@ -66,8 +81,7 @@ export default function Login({ setIsAuthenticated }: LoginProps) {
         setIsAuthenticated(true)
         navigate('/dashboard')
       }
-    } catch (error) {
-      console.error('Login error:', error)
+    } catch {
       setErrors({ email: 'An error occurred. Please try again.' })
     } finally {
       setIsLoading(false)
@@ -76,7 +90,14 @@ export default function Login({ setIsAuthenticated }: LoginProps) {
 
   return (
     <AuthLayout title="Welcome Back" subtitle="Access Your Dashboard Securely">
+
+      {/* ── Inactivity / session expired notice ──────────────────────────── */}
+      {sessionExpiredMsg && (
+        <div className="remote-logout-notice">{sessionExpiredMsg}</div>
+      )}
+
       <form onSubmit={handleSubmit} className="login-form">
+        {errors.general && <div className="error-banner">{errors.general}</div>}
 
         {/* Email */}
         <div className="form-group">
@@ -113,13 +134,41 @@ export default function Login({ setIsAuthenticated }: LoginProps) {
 
         {/* Submit */}
         <button type="submit" disabled={isLoading} className="submit-btn">
-          {isLoading ? (<><span className="spinner"></span>Signing in...</>) : (<>Sign In<ArrowRight size={18} /></>)}
+          {isLoading
+            ? <><span className="spinner"></span>Signing in...</>
+            : <>Sign In <ArrowRight size={18} /></>}
         </button>
       </form>
 
+      {/* ── Split Signup ─────────────────────────────────────────────────── */}
       <div className="toggle-auth">
-        Don't have an account?{' '}<Link to="/signup">Sign up</Link>
+        Don't have an account?{' '}
+        <button
+          className="signup-trigger"
+          onClick={() => setShowSignupMenu(prev => !prev)}
+        >
+          Sign up ▾
+        </button>
       </div>
+
+      {showSignupMenu && (
+        <div className="signup-menu">
+          <Link to="/signup?type=individual" className="signup-option" onClick={() => setShowSignupMenu(false)}>
+            <span className="signup-option-icon">👤</span>
+            <div>
+              <strong>Individual</strong>
+              <small>Personal account for one user</small>
+            </div>
+          </Link>
+          <Link to="/signup?type=organization" className="signup-option" onClick={() => setShowSignupMenu(false)}>
+            <span className="signup-option-icon">🏢</span>
+            <div>
+              <strong>Organization</strong>
+              <small>Team account with admin controls</small>
+            </div>
+          </Link>
+        </div>
+      )}
     </AuthLayout>
   )
 }

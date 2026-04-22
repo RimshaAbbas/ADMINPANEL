@@ -1,388 +1,325 @@
 import React, { useState } from 'react'
-import { Link } from 'react-router-dom'
-import { User, Mail, Lock, Eye, EyeOff, ArrowRight, CheckCircle, Building, Globe } from 'lucide-react'
+import { useNavigate, useSearchParams, Link } from 'react-router-dom'
+import {
+  Mail, Lock, Eye, EyeOff, User, Building2, Globe,
+  ArrowRight, Check, X, AlertCircle,
+} from 'lucide-react'
 import AuthLayout from '../components/AuthLayout'
 import { supabase, dbHelpers } from '../lib/supabase'
-import '../styles/Signup.css' // Import the CSS file for styling
-interface SignupFormData {
-  orgName: string
-  subdomain: string
-  name: string
-  email: string
-  password: string
-  confirmPassword: string
+import '../styles/Signup.css'
+
+interface SignupProps {
+  setIsAuthenticated: (value: boolean) => void
 }
 
-interface PasswordStrength {
-  hasMinLength: boolean
-  hasUppercase: boolean
-  hasLowercase: boolean
-  hasNumber: boolean
-  hasSpecialChar: boolean
-}
+const checks = [
+  { label: 'At least 8 characters', test: (p: string) => p.length >= 8 },
+  { label: 'One uppercase letter',   test: (p: string) => /[A-Z]/.test(p) },
+  { label: 'One number',             test: (p: string) => /\d/.test(p) },
+  { label: 'One special character',  test: (p: string) => /[!@#$%^&*]/.test(p) },
+]
 
-interface SubdomainCheckResult {
-  available: boolean
-  checking: boolean
-  message: string
-}
+export default function Signup({ setIsAuthenticated }: SignupProps) {
+  const [searchParams] = useSearchParams()
+  const navigate = useNavigate()
+  const type = searchParams.get('type') === 'organization' ? 'organization' : 'individual'
 
-export default function Signup() {
-  const [formData, setFormData] = useState<SignupFormData>({
-    orgName: '',
-    subdomain: '',
-    name: '',
-    email: '',
-    password: '',
-    confirmPassword: ''
-  })
-  const [errors, setErrors] = useState<Partial<SignupFormData>>({})
-  const [subdomainCheck, setSubdomainCheck] = useState<SubdomainCheckResult>({
-    available: false,
-    checking: false,
-    message: ''
-  })
+  const [indForm, setIndForm] = useState({ name: '', email: '', password: '', confirm: '' })
+  const [orgForm, setOrgForm] = useState({ orgName: '', subdomain: '', adminName: '', email: '', password: '', confirm: '' })
+  const [errors, setErrors]             = useState<Record<string, string>>({})
   const [showPassword, setShowPassword] = useState(false)
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false)
-  const [isLoading, setIsLoading] = useState(false)
-  const [emailSent, setEmailSent] = useState(false)
+  const [showConfirm, setShowConfirm]   = useState(false)
+  const [isLoading, setIsLoading]       = useState(false)
+  const [success, setSuccess]           = useState(false)
+  const [dbError, setDbError]           = useState<string | null>(null)
 
-  // Debounce timer for subdomain validation
-  let subdomainDebounceTimer: ReturnType<typeof setTimeout> | null = null
-
-  const passwordStrength: PasswordStrength = {
-    hasMinLength: formData.password.length >= 8,
-    hasUppercase: /[A-Z]/.test(formData.password),
-    hasLowercase: /[a-z]/.test(formData.password),
-    hasNumber: /[0-9]/.test(formData.password),
-    hasSpecialChar: /[!@#$%^&*(),.?":{}|<>]/.test(formData.password),
-  }
-
-  const isPasswordStrong = Object.values(passwordStrength).every(Boolean)
-
-  const validateEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
-
-  const validateSubdomainFormat = (subdomain: string) => {
-    // Only lowercase letters, numbers, and hyphens, must start with letter
-    return /^[a-z][a-z0-9-]*$/.test(subdomain) && subdomain.length >= 3
-  }
-
-  const checkSubdomainAvailability = async (subdomain: string) => {
-    if (!subdomain || subdomain.length < 3) {
-      setSubdomainCheck({ available: false, checking: false, message: '' })
-      return
+  const validate = () => {
+    const e: Record<string, string> = {}
+    if (type === 'individual') {
+      if (!indForm.name.trim())    e.name     = 'Full name is required'
+      if (!indForm.email.trim())   e.email    = 'Email is required'
+      else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(indForm.email)) e.email = 'Invalid email'
+      if (!indForm.password)       e.password = 'Password is required'
+      else if (indForm.password.length < 8) e.password = 'Min 8 characters'
+      if (indForm.confirm !== indForm.password) e.confirm = 'Passwords do not match'
+    } else {
+      if (!orgForm.orgName.trim())   e.orgName   = 'Organization name is required'
+      if (!orgForm.subdomain.trim()) e.subdomain = 'Subdomain is required'
+      else if (!/^[a-z0-9-]+$/.test(orgForm.subdomain)) e.subdomain = 'Lowercase, numbers, hyphens only'
+      if (!orgForm.adminName.trim()) e.adminName = 'Admin full name is required'
+      if (!orgForm.email.trim())     e.email     = 'Email is required'
+      else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(orgForm.email)) e.email = 'Invalid email'
+      if (!orgForm.password)         e.password  = 'Password is required'
+      else if (orgForm.password.length < 8) e.password = 'Min 8 characters'
+      if (orgForm.confirm !== orgForm.password) e.confirm = 'Passwords do not match'
     }
-
-    if (!validateSubdomainFormat(subdomain)) {
-      setSubdomainCheck({ 
-        available: false, 
-        checking: false, 
-        message: 'Invalid format. Use lowercase letters, numbers, and hyphens only.' 
-      })
-      return
-    }
-
-    setSubdomainCheck({ available: false, checking: true, message: 'Checking availability...' })
-
-    try {
-      const { data, error } = await supabase
-        .from('organizations')
-        .select('id')
-        .eq('subdomain', subdomain.toLowerCase())
-        .single()
-
-      if (error && error.code === 'PGRST116') {
-        // No rows found - subdomain is available
-        setSubdomainCheck({ available: true, checking: false, message: 'Subdomain is available!' })
-      } else if (data) {
-        // Subdomain already exists
-        setSubdomainCheck({ available: false, checking: false, message: 'Subdomain is already taken.' })
-      } else {
-        setSubdomainCheck({ available: false, checking: false, message: 'Error checking subdomain.' })
-      }
-    } catch (err) {
-      setSubdomainCheck({ available: false, checking: false, message: 'Error checking subdomain.' })
-    }
-  }
-
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value } = e.target
-    setFormData(prev => ({ ...prev, [name]: value }))
-    
-    if (errors[name as keyof SignupFormData]) {
-      setErrors(prev => ({ ...prev, [name]: '' }))
-    }
-
-    // Handle subdomain validation with debounce
-    if (name === 'subdomain') {
-      if (subdomainDebounceTimer) {
-        clearTimeout(subdomainDebounceTimer)
-      }
-      subdomainDebounceTimer = setTimeout(() => {
-        checkSubdomainAvailability(value.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/^-/, ''))
-      }, 500)
-    }
+    return e
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    const newErrors: Partial<SignupFormData> = {}
+    setDbError(null)
 
-    // Validate organization name
-    if (!formData.orgName.trim()) newErrors.orgName = 'Organization name is required'
-
-    // Validate subdomain
-    if (!formData.subdomain.trim()) {
-      newErrors.subdomain = 'Subdomain is required'
-    } else if (!validateSubdomainFormat(formData.subdomain)) {
-      newErrors.subdomain = 'Invalid subdomain format'
-    } else if (!subdomainCheck.available) {
-      newErrors.subdomain = subdomainCheck.message || 'Subdomain is not available'
-    }
-
-    // Validate admin name
-    if (!formData.name.trim()) newErrors.name = 'Name is required'
-    
-    // Validate email
-    if (!formData.email.trim()) newErrors.email = 'Email is required'
-    else if (!validateEmail(formData.email)) newErrors.email = 'Please enter a valid email'
-    
-    // Validate password
-    if (!formData.password.trim()) newErrors.password = 'Password is required'
-    else if (!isPasswordStrong) newErrors.password = 'Password does not meet all requirements'
-    
-    // Validate password confirmation
-    if (!formData.confirmPassword.trim()) newErrors.confirmPassword = 'Please confirm your password'
-    else if (formData.password !== formData.confirmPassword) newErrors.confirmPassword = 'Passwords do not match'
-
-    if (Object.keys(newErrors).length > 0) {
-      setErrors(newErrors)
-      return
-    }
+    const errs = validate()
+    if (Object.keys(errs).length) { setErrors(errs); return }
 
     setIsLoading(true)
 
     try {
-      // Step 1: Create the organization first
-      const { data: orgData, error: orgError } = await supabase
-        .from('organizations')
-        .insert([
-          {
-            name: formData.orgName.trim(),
-            subdomain: formData.subdomain.toLowerCase().trim(),
-            owner_id: null // Will be updated after user creation
-          }
-        ])
-        .select()
-        .single()
+      const email    = type === 'individual' ? indForm.email    : orgForm.email
+      const password = type === 'individual' ? indForm.password : orgForm.password
+      const name     = type === 'individual' ? indForm.name     : orgForm.adminName
 
-      if (orgError) {
-        // Check if it's a duplicate subdomain error
-        if (orgError.code === '23505') {
-          setErrors({ subdomain: 'Subdomain is already taken. Please choose another.' })
-        } else {
-          setErrors({ orgName: 'Failed to create organization. Please try again.' })
-        }
-        return
-      }
-
-      if (!orgData) {
-        setErrors({ orgName: 'Failed to create organization. Please try again.' })
-        return
-      }
-
-      const organizationId = orgData.id
-
-      // Step 2: Create the admin user with org_id in metadata
+      // ── STEP 1: Create Supabase Auth account ─────────────────────────────
       const { data: authData, error: authError } = await supabase.auth.signUp({
-        email: formData.email,
-        password: formData.password,
+        email,
+        password,
         options: {
-          data: { 
-            name: formData.name,
-            org_id: organizationId,
-            organization_name: formData.orgName.trim()
+          data: {
+            full_name:    name,
+            account_type: type,
+            org_name:     type === 'organization' ? orgForm.orgName   : undefined,
+            subdomain:    type === 'organization' ? orgForm.subdomain : undefined,
           },
-          emailRedirectTo: `${window.location.origin}/login`
-        }
+        },
       })
 
       if (authError) {
-        // Rollback: Delete the organization if user creation fails
-        await supabase.from('organizations').delete().eq('id', organizationId)
-        setErrors({ email: authError.message })
+        // "User already registered" is the most common error — give a clear message
+        if (
+          authError.message.toLowerCase().includes('already registered') ||
+          authError.message.toLowerCase().includes('already exists')
+        ) {
+          setErrors({ general: 'An account with this email already exists. Try signing in.' })
+        } else {
+          setErrors({ general: authError.message })
+        }
+        setIsLoading(false)
         return
       }
 
-      if (authData.user) {
-        // Step 3: Update the organization with the owner_id
-        await supabase
-          .from('organizations')
-          .update({ owner_id: authData.user.id })
-          .eq('id', organizationId)
-
-        // Step 4: Create user profile with organization link
-        await dbHelpers.createUserProfile({
-          user_id: authData.user.id,
-          name: formData.name,
-          email: formData.email,
-          role: 'admin',
-          organization_id: organizationId
-        })
-
-        setEmailSent(true)
+      if (!authData.user) {
+        setErrors({ general: 'Failed to create account. Please try again.' })
+        setIsLoading(false)
+        return
       }
-    } catch (error) {
-      console.error('Signup error:', error)
-      setErrors({ email: 'An error occurred. Please try again.' })
+
+      // ── STEP 2: Decide role — first-ever user becomes super_admin ─────────
+      // Every subsequent user is "viewer"; admin can promote them later.
+      const adminExists = await dbHelpers.checkIfAdminExists()
+      const assignedRole = adminExists ? 'viewer' : 'super_admin'
+
+      // ── STEP 3: Save profile to database ─────────────────────────────────
+      const { error: profileError } = await dbHelpers.createUserProfile({
+        user_id:      authData.user.id,
+        name,
+        email,
+        role:         assignedRole,
+        account_type: type,
+        org_name:     type === 'organization' ? orgForm.orgName   : undefined,
+        subdomain:    type === 'organization' ? orgForm.subdomain : undefined,
+      })
+
+      if (profileError) {
+        console.error('DB error:', profileError)
+        // Auth account was created — don't block the user.
+        // Profile will be auto-created on next login via getMyProfile fallback.
+        console.warn('Profile save failed, will retry on next login')
+      }
+
+      setSuccess(true)
+
+    } catch (err) {
+      setDbError(err instanceof Error ? err.message : 'Something went wrong. Please try again.')
     } finally {
       setIsLoading(false)
     }
   }
 
-  // ✅ Show this screen after signup
-  if (emailSent) {
+  // ── Success screen ────────────────────────────────────────────────────────
+  if (success) {
     return (
-      <AuthLayout title="Check Your Email" subtitle="We've sent you a confirmation link">
-        <div className="email-sent-container">
-          <CheckCircle size={64} className="email-sent-icon" />
-          <p className="email-sent-text">
-            A confirmation link has been sent to <strong>{formData.email}</strong>.
-            Please check your inbox and click the link to activate your account.
+      <AuthLayout title="Check Your Email ✅" subtitle="Confirmation link sent">
+        <div className="success-container">
+          <div className="success-icon-wrap">
+            <Check size={40} color="#34d399" />
+          </div>
+          <p className="success-text">
+            Almost there! Click the link in your inbox to activate your account.
+            <br /><br />
+            Your account starts as <strong style={{ color: '#f472b6' }}>Viewer</strong> —
+            an admin can upgrade your access.
           </p>
-          <p className="email-sent-note">
-            After confirming, you'll be redirected to the login page.
-          </p>
-          <Link to="/login" className="submit-btn" style={{ textAlign: 'center', display: 'block', marginTop: '1rem' }}>
-            Go to Login
+          <p className="success-note">Didn't get it? Check your spam folder.</p>
+          <Link
+            to="/login"
+            className="submit-btn"
+            style={{ marginTop: '1.5rem', display: 'flex', justifyContent: 'center', gap: '8px' }}
+          >
+            Back to Sign In <ArrowRight size={18} />
           </Link>
         </div>
       </AuthLayout>
     )
   }
 
+  // ── Signup form ───────────────────────────────────────────────────────────
   return (
-    <AuthLayout title="Create Account" subtitle="Join our platform in seconds">
-      <form onSubmit={handleSubmit} className="signup-form">
+    <AuthLayout
+      title={type === 'individual' ? 'Create Account' : 'Create Organization'}
+      subtitle={type === 'individual' ? "Join us today — it's free" : 'Set up your team workspace'}
+    >
+      <div className="account-type-pills">
+        <Link to="/signup?type=individual"   className={`pill ${type === 'individual'   ? 'pill-active' : ''}`}>
+          👤 Individual
+        </Link>
+        <Link to="/signup?type=organization" className={`pill ${type === 'organization' ? 'pill-active' : ''}`}>
+          🏢 Organization
+        </Link>
+      </div>
 
-        {/* Organization Name */}
-        <div className="form-group">
-          <label htmlFor="orgName">Organization Name</label>
-          <div className="input-wrapper">
-            <Building className="input-icon" size={20} />
-            <input type="text" id="orgName" name="orgName" value={formData.orgName}
-              onChange={handleChange} placeholder="Acme Corporation"
-              className={errors.orgName ? 'error' : ''} />
+      <form onSubmit={handleSubmit} className="login-form" style={{ marginTop: '1rem' }}>
+
+        {errors.general && (
+          <div className="error-banner">
+            <AlertCircle size={16} /> {errors.general}
           </div>
-          {errors.orgName && <span className="error-text">{errors.orgName}</span>}
-        </div>
+        )}
 
-        {/* Subdomain */}
-        <div className="form-group">
-          <label htmlFor="subdomain">Subdomain</label>
-          <div className="input-wrapper">
-            <Globe className="input-icon" size={20} />
-            <div className="subdomain-input-group">
-              <input type="text" id="subdomain" name="subdomain" value={formData.subdomain}
-                onChange={handleChange} placeholder="your-company"
-                className={`${errors.subdomain ? 'error' : ''} ${subdomainCheck.available ? 'success' : ''}`}
-                autoComplete="off" />
-              <span className="subdomain-suffix">.yourapp.com</span>
-            </div>
-            {subdomainCheck.checking && (
-              <span className="subdomain-status checking">
-                <span className="spinner-small"></span> Checking...
-              </span>
-            )}
-            {subdomainCheck.available && !subdomainCheck.checking && (
-              <span className="subdomain-status available">
-                ✓ {subdomainCheck.message}
-              </span>
-            )}
-            {!subdomainCheck.available && !subdomainCheck.checking && subdomainCheck.message && (
-              <span className="subdomain-status taken">
-                ✗ {subdomainCheck.message}
-              </span>
-            )}
+        {dbError && (
+          <div className="error-banner">
+            <AlertCircle size={16} /> Database Error: {dbError}
           </div>
-          {errors.subdomain && <span className="error-text">{errors.subdomain}</span>}
-          <span className="form-hint">Choose a unique subdomain for your organization (min 3 characters)</span>
-        </div>
+        )}
 
-        {/* Admin Name */}
-        <div className="form-group">
-          <label htmlFor="name">Admin Full Name</label>
-          <div className="input-wrapper">
-            <User className="input-icon" size={20} />
-            <input type="text" id="name" name="name" value={formData.name}
-              onChange={handleChange} placeholder="John Doe"
-              className={errors.name ? 'error' : ''} />
-          </div>
-          {errors.name && <span className="error-text">{errors.name}</span>}
-        </div>
+        {/* INDIVIDUAL FORM */}
+        {type === 'individual' && (<>
+          <Field label="Full Name" icon={<User size={20} />} error={errors.name}>
+            <input type="text" value={indForm.name} placeholder="Jane Doe"
+              className={errors.name ? 'error' : ''}
+              onChange={e => { setIndForm(p => ({ ...p, name: e.target.value })); setErrors(p => ({ ...p, name: '' })) }} />
+          </Field>
 
-        {/* Email */}
-        <div className="form-group">
-          <label htmlFor="email">Email Address</label>
-          <div className="input-wrapper">
-            <Mail className="input-icon" size={20} />
-            <input type="email" id="email" name="email" value={formData.email}
-              onChange={handleChange} placeholder="you@example.com"
-              className={errors.email ? 'error' : ''} />
-          </div>
-          {errors.email && <span className="error-text">{errors.email}</span>}
-        </div>
+          <Field label="Email Address" icon={<Mail size={20} />} error={errors.email}>
+            <input type="email" value={indForm.email} placeholder="you@example.com"
+              className={errors.email ? 'error' : ''}
+              onChange={e => { setIndForm(p => ({ ...p, email: e.target.value })); setErrors(p => ({ ...p, email: '' })) }} />
+          </Field>
 
-        {/* Password */}
-        <div className="form-group">
-          <label htmlFor="password">Password</label>
-          <div className="input-wrapper">
-            <Lock className="input-icon" size={20} />
-            <input type={showPassword ? 'text' : 'password'} id="password"
-              name="password" value={formData.password} onChange={handleChange}
-              placeholder="••••••••" className={errors.password ? 'error' : ''} />
-            <button type="button" className="toggle-password" onClick={() => setShowPassword(!showPassword)}>
-              {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
-            </button>
-          </div>
-          {errors.password && <span className="error-text">{errors.password}</span>}
+          <Field label="Password" icon={<Lock size={20} />} error={errors.password}
+            toggle={<ToggleBtn show={showPassword} onClick={() => setShowPassword(p => !p)} />}>
+            <input type={showPassword ? 'text' : 'password'} value={indForm.password}
+              placeholder="••••••••" className={errors.password ? 'error' : ''}
+              onChange={e => { setIndForm(p => ({ ...p, password: e.target.value })); setErrors(p => ({ ...p, password: '' })) }} />
+          </Field>
 
-          {/* Password strength checklist */}
-          {formData.password.length > 0 && (
-            <ul className="password-checklist">
-              <li className={passwordStrength.hasMinLength ? 'valid' : 'invalid'}>✔ At least 8 characters</li>
-              <li className={passwordStrength.hasUppercase ? 'valid' : 'invalid'}>✔ At least one uppercase letter (A-Z)</li>
-              <li className={passwordStrength.hasLowercase ? 'valid' : 'invalid'}>✔ At least one lowercase letter (a-z)</li>
-              <li className={passwordStrength.hasNumber ? 'valid' : 'invalid'}>✔ At least one number (0-9)</li>
-              <li className={passwordStrength.hasSpecialChar ? 'valid' : 'invalid'}>✔ At least one special character (!@#$...)</li>
-            </ul>
-          )}
-        </div>
+          <PasswordChecklist password={indForm.password} />
 
-        {/* Confirm Password */}
-        <div className="form-group">
-          <label htmlFor="confirmPassword">Confirm Password</label>
-          <div className="input-wrapper">
-            <Lock className="input-icon" size={20} />
-            <input type={showConfirmPassword ? 'text' : 'password'} id="confirmPassword"
-              name="confirmPassword" value={formData.confirmPassword} onChange={handleChange}
-              placeholder="••••••••" className={errors.confirmPassword ? 'error' : ''} />
-            <button type="button" className="toggle-password" onClick={() => setShowConfirmPassword(!showConfirmPassword)}>
-              {showConfirmPassword ? <EyeOff size={20} /> : <Eye size={20} />}
-            </button>
-          </div>
-          {errors.confirmPassword && <span className="error-text">{errors.confirmPassword}</span>}
-        </div>
+          <Field label="Confirm Password" icon={<Lock size={20} />} error={errors.confirm}
+            toggle={<ToggleBtn show={showConfirm} onClick={() => setShowConfirm(p => !p)} />}>
+            <input type={showConfirm ? 'text' : 'password'} value={indForm.confirm}
+              placeholder="••••••••" className={errors.confirm ? 'error' : ''}
+              onChange={e => { setIndForm(p => ({ ...p, confirm: e.target.value })); setErrors(p => ({ ...p, confirm: '' })) }} />
+          </Field>
+        </>)}
 
-        {/* Submit */}
+        {/* ORGANIZATION FORM */}
+        {type === 'organization' && (<>
+          <Field label="Organization Name" icon={<Building2 size={20} />} error={errors.orgName}>
+            <input type="text" value={orgForm.orgName} placeholder="Acme Corp"
+              className={errors.orgName ? 'error' : ''}
+              onChange={e => { setOrgForm(p => ({ ...p, orgName: e.target.value })); setErrors(p => ({ ...p, orgName: '' })) }} />
+          </Field>
+
+          <Field label="Subdomain" icon={<Globe size={20} />} error={errors.subdomain}>
+            <input type="text" value={orgForm.subdomain} placeholder="acme"
+              className={errors.subdomain ? 'error' : ''}
+              onChange={e => { setOrgForm(p => ({ ...p, subdomain: e.target.value.toLowerCase() })); setErrors(p => ({ ...p, subdomain: '' })) }} />
+            {orgForm.subdomain && <span className="subdomain-preview">{orgForm.subdomain}.yourapp.com</span>}
+          </Field>
+
+          <Field label="Admin Full Name" icon={<User size={20} />} error={errors.adminName}>
+            <input type="text" value={orgForm.adminName} placeholder="John Smith"
+              className={errors.adminName ? 'error' : ''}
+              onChange={e => { setOrgForm(p => ({ ...p, adminName: e.target.value })); setErrors(p => ({ ...p, adminName: '' })) }} />
+          </Field>
+
+          <Field label="Admin Email" icon={<Mail size={20} />} error={errors.email}>
+            <input type="email" value={orgForm.email} placeholder="admin@acme.com"
+              className={errors.email ? 'error' : ''}
+              onChange={e => { setOrgForm(p => ({ ...p, email: e.target.value })); setErrors(p => ({ ...p, email: '' })) }} />
+          </Field>
+
+          <Field label="Password" icon={<Lock size={20} />} error={errors.password}
+            toggle={<ToggleBtn show={showPassword} onClick={() => setShowPassword(p => !p)} />}>
+            <input type={showPassword ? 'text' : 'password'} value={orgForm.password}
+              placeholder="••••••••" className={errors.password ? 'error' : ''}
+              onChange={e => { setOrgForm(p => ({ ...p, password: e.target.value })); setErrors(p => ({ ...p, password: '' })) }} />
+          </Field>
+
+          <PasswordChecklist password={orgForm.password} />
+
+          <Field label="Confirm Password" icon={<Lock size={20} />} error={errors.confirm}
+            toggle={<ToggleBtn show={showConfirm} onClick={() => setShowConfirm(p => !p)} />}>
+            <input type={showConfirm ? 'text' : 'password'} value={orgForm.confirm}
+              placeholder="••••••••" className={errors.confirm ? 'error' : ''}
+              onChange={e => { setOrgForm(p => ({ ...p, confirm: e.target.value })); setErrors(p => ({ ...p, confirm: '' })) }} />
+          </Field>
+        </>)}
+
         <button type="submit" disabled={isLoading} className="submit-btn">
-          {isLoading ? (<><span className="spinner"></span>Creating Account...</>) : (<>Create Account<ArrowRight size={18} /></>)}
+          {isLoading
+            ? <><span className="spinner" />Creating account...</>
+            : <>Create Account <ArrowRight size={18} /></>}
         </button>
       </form>
 
       <div className="toggle-auth">
-        Already have an account?{' '}<Link to="/login">Sign in</Link>
+        Already have an account? <Link to="/login">Sign in</Link>
       </div>
     </AuthLayout>
+  )
+}
+
+// ── Sub-components ────────────────────────────────────────────────────────────
+
+function Field({ label, icon, error, toggle, children }: {
+  label: string
+  icon: React.ReactNode
+  error?: string
+  toggle?: React.ReactNode
+  children: React.ReactNode
+}) {
+  return (
+    <div className="form-group">
+      <label>{label}</label>
+      <div className="input-wrapper">
+        <span className="input-icon">{icon}</span>
+        {children}
+        {toggle}
+      </div>
+      {error && <span className="error-text">{error}</span>}
+    </div>
+  )
+}
+
+function ToggleBtn({ show, onClick }: { show: boolean; onClick: () => void }) {
+  return (
+    <button type="button" className="toggle-password" onClick={onClick}>
+      {show ? <EyeOff size={20} /> : <Eye size={20} />}
+    </button>
+  )
+}
+
+function PasswordChecklist({ password }: { password: string }) {
+  if (!password) return null
+  return (
+    <ul className="password-checklist">
+      {checks.map(c => (
+        <li key={c.label} className={c.test(password) ? 'valid' : 'invalid'}>
+          {c.test(password) ? <Check size={11} /> : <X size={11} />} {c.label}
+        </li>
+      ))}
+    </ul>
   )
 }
